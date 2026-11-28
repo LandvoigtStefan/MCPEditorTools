@@ -155,4 +155,31 @@ public:
 	 */
 	UFUNCTION(meta = (AICallable))
 	static FString RemoveInterfaceFromBlueprint(const FString& BlueprintPath, const FString& InterfacePath);
+
+	/**
+	 * Moves ALL links of one node's OUTPUT pin to another node's OUTPUT pin (the "replace this value source by that one" step: every consumer of the old value then reads the new one).
+	 * All-or-nothing: if the schema refuses even one consumer (type mismatch, would link a node to itself) nothing is moved and the error lists the refused consumers.
+	 * The old node stays in the graph, unlinked on that pin (delete it later with FindUnconnectedNodes / FindDeadNodes). Recompiles when something moved; does NOT save.
+	 * @param BlueprintPath Asset path, e.g. /Game/Folder/BP_Name
+	 * @param GraphName Graph name (EventGraph or a function name)
+	 * @param FromNode Node name whose output links are taken away (e.g. K2Node_CallFunction_12)
+	 * @param FromPin Name of the OUTPUT pin on FromNode (e.g. ReturnValue)
+	 * @param ToNode Node name that takes over the links
+	 * @param ToPin Name of the OUTPUT pin on ToNode
+	 * @param bDryRun true = only list the consumers and check the schema, move nothing
+	 * @return First line "dry_run=<bool> links=<n> moved=<n>", then one line per consumer "Node.Pin", or "ERROR: ..."
+	 */
+	UFUNCTION(meta = (AICallable))
+	static FString RelinkNodeOutputs(const FString& BlueprintPath, const FString& GraphName, const FString& FromNode, const FString& FromPin, const FString& ToNode, const FString& ToPin, bool bDryRun);
+
+	/**
+	 * Lists the nodes of a graph that match a filter, together with what they are linked to (read-only). The filter is matched case-insensitively against the node class name,
+	 * the displayed title (also without spaces), the called function name and the variable name of Get/Set nodes, so "MapRange", "SetLeanDeg" or "K2Node_Select" all work.
+	 * @param BlueprintPath Asset path, e.g. /Game/Folder/BP_Name
+	 * @param GraphName Graph name (EventGraph or a function name) or "*" for ALL graphs
+	 * @param Filter Text to look for (must not be empty)
+	 * @return First line "matches=<n>", then per node "Graph | Node | Class | Title | X,Y" followed by indented lines "  out <Pin> -> Node.Pin" and "  in <Pin> <- Node.Pin" for every linked pin, or "ERROR: ..."
+	 */
+	UFUNCTION(meta = (AICallable))
+	static FString ListNodesByType(const FString& BlueprintPath, const FString& GraphName, const FString& Filter);
 };

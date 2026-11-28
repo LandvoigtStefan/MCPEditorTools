@@ -7,6 +7,8 @@
 #include "K2Node_FunctionResult.h"
 #include "K2Node_Event.h"
 #include "K2Node_CustomEvent.h"
+#include "K2Node_CallFunction.h"
+#include "K2Node_Variable.h"
 #include "EdGraphSchema_K2.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "PackageTools.h"
@@ -372,6 +374,103 @@ FString UMCPEditorToolsToolset::ConnectPins(const FString& BlueprintPath, const 
 	}
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 	return FString::Printf(TEXT("OK connected %s.%s -> %s.%s (asset not saved)"), *FromNode, *FromPin, *ToNode, *ToPin);
+}
+
+FString UMCPEditorToolsToolset::RelinkNodeOutputs(const FString& BlueprintPath, const FString& GraphName, const FString& FromNode, const FString& FromPin, const FString& ToNode, const FString& ToPin, bool bDryRun)
+{
+	FString Err;
+	UBlueprint* BP = MCPToolUtils::LoadBlueprint(BlueprintPath, Err);
+	if (!BP) { return Err; }
+	UEdGraph* Graph = MCPToolUtils::FindGraph(BP, GraphName);
+	if (!Graph) { return MCPToolUtils::Error(FString::Printf(TEXT("graph '%s' not found in %s"), *GraphName, *BlueprintPath)); }
+	UEdGraphNode* A = FindNodeByName(Graph, FromNode);
+	if (!A) { return MCPToolUtils::Error(FString::Printf(TEXT("node '%s' not found in graph %s"), *FromNode, *GraphName)); }
+	UEdGraphNode* B = FindNodeByName(Graph, ToNode);
+	if (!B) { return MCPToolUtils::Error(FString::Printf(TEXT("node '%s' not found in graph %s"), *ToNode, *GraphName)); }
+	UEdGraphPin* PinA = FindPinByName(A, FromPin, EGPD_Output);
+	if (!PinA) { return MCPToolUtils::Error(FString::Printf(TEXT("output pin '%s' not found on %s. Output pins: %s"), *FromPin, *FromNode, *ListPins(A, EGPD_Output))); }
+	UEdGraphPin* PinB = FindPinByName(B, ToPin, EGPD_Output);
+	if (!PinB) { return MCPToolUtils::Error(FString::Printf(TEXT("output pin '%s' not found on %s. Output pins: %s"), *ToPin, *ToNode, *ListPins(B, EGPD_Output))); }
+	if (PinA == PinB) { return MCPToolUtils::Error(TEXT("source and target pin are the same pin")); }
+
+	const UEdGraphSchema* Schema = Graph->GetSchema();
+	const TArray<UEdGraphPin*> Consumers = PinA->LinkedTo; // copy: the links change while we move
+	TArray<FString> Lines, Refused;
+	for (UEdGraphPin* Consumer : Consumers)
+	{
+		const FString Name = FString::Printf(TEXT("%s.%s"), *Consumer->GetOwningNode()->GetName(), *Consumer->PinName.ToString());
+		Lines.Add(Name);
+		if (Consumer->GetOwningNode() == B) { Refused.Add(Name + TEXT(" (belongs to the target node itself)")); continue; }
+		const FPinConnectionResponse Response = Schema->CanCreateConnection(PinB, Consumer);
+		if (Response.Response == CONNECT_RESPONSE_DISALLOW) { Refused.Add(Name + TEXT(" (") + Response.Message.ToString() + TEXT(")")); }
+	}
+	if (Refused.Num() > 0)
+	{
+		return MCPToolUtils::Error(FString::Printf(TEXT("nothing moved, the schema refuses %d of %d consumers: %s"), Refused.Num(), Consumers.Num(), *FString::Join(Refused, TEXT("; "))));
+	}
+
+	int32 Moved = 0;
+	if (!bDryRun && Consumers.Num() > 0)
+	{
+		for (UEdGraphPin* Consumer : Consumers)
+		{
+			PinA->BreakLinkTo(Consumer);
+			if (Schema->TryCreateConnection(PinB, Consumer)) { ++Moved; }
+		}
+		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+		FKismetEditorUtilities::CompileBlueprint(BP);
+	}
+	return FString::Printf(TEXT("dry_run=%s links=%d moved=%d\n%s"), bDryRun ? TEXT("true") : TEXT("false"), Consumers.Num(), Moved, *FString::Join(Lines, TEXT("\n")));
+}
+
+static bool NodeMatchesFilter(UEdGraphNode* Node, const FString& Filter, FString& OutTitle)
+{
+	OutTitle = Node->GetNodeTitle(ENodeTitleType::ListView).ToString().Replace(TEXT("\n"), TEXT(" "));
+	if (OutTitle.Contains(Filter, ESearchCase::IgnoreCase) || OutTitle.Replace(TEXT(" "), TEXT("")).Contains(Filter, ESearchCase::IgnoreCase)) { return true; }
+	if (Node->GetClass()->GetName().Contains(Filter, ESearchCase::IgnoreCase)) { return true; }
+	if (const UK2Node_CallFunction* Call = Cast<UK2Node_CallFunction>(Node))
+	{
+		if (Call->FunctionReference.GetMemberName().ToString().Contains(Filter, ESearchCase::IgnoreCase)) { return true; }
+	}
+	if (const UK2Node_Variable* Var = Cast<UK2Node_Variable>(Node))
+	{
+		if (Var->GetVarName().ToString().Contains(Filter, ESearchCase::IgnoreCase)) { return true; }
+	}
+	return false;
+}
+
+FString UMCPEditorToolsToolset::ListNodesByType(const FString& BlueprintPath, const FString& GraphName, const FString& Filter)
+{
+	if (Filter.IsEmpty()) { return MCPToolUtils::Error(TEXT("Filter is empty")); }
+	FString Err;
+	UBlueprint* BP = MCPToolUtils::LoadBlueprint(BlueprintPath, Err);
+	if (!BP) { return Err; }
+	TArray<UEdGraph*> Graphs;
+	if (GraphName == TEXT("*")) { MCPToolUtils::GetAllGraphs(BP, Graphs); }
+	else if (UEdGraph* G = MCPToolUtils::FindGraph(BP, GraphName)) { Graphs.Add(G); }
+	else { return MCPToolUtils::Error(FString::Printf(TEXT("graph '%s' not found in %s"), *GraphName, *BlueprintPath)); }
+
+	int32 Matches = 0;
+	FString Body;
+	for (UEdGraph* Graph : Graphs)
+	{
+		for (UEdGraphNode* Node : Graph->Nodes)
+		{
+			FString Title;
+			if (!Node || !NodeMatchesFilter(Node, Filter, Title)) { continue; }
+			++Matches;
+			Body += FString::Printf(TEXT("%s | %s | %s | %s | %d,%d\n"), *Graph->GetName(), *Node->GetName(), *Node->GetClass()->GetName(), *Title, Node->NodePosX, Node->NodePosY);
+			for (UEdGraphPin* Pin : Node->Pins)
+			{
+				for (UEdGraphPin* Other : Pin->LinkedTo)
+				{
+					const bool bOut = Pin->Direction == EGPD_Output;
+					Body += FString::Printf(TEXT("  %s %s %s %s.%s\n"), bOut ? TEXT("out") : TEXT("in"), *Pin->PinName.ToString(), bOut ? TEXT("->") : TEXT("<-"), *Other->GetOwningNode()->GetName(), *Other->PinName.ToString());
+				}
+			}
+		}
+	}
+	return FString::Printf(TEXT("matches=%d\n%s"), Matches, *Body);
 }
 
 FString UMCPEditorToolsToolset::SetFunctionPure(const FString& BlueprintPath, const FString& FunctionName, bool bPure)
