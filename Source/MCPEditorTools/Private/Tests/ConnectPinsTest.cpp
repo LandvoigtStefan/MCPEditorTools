@@ -3,6 +3,7 @@
 #include "MCPTestUtils.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_FunctionEntry.h"
+#include "K2Node_FunctionResult.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Kismet/KismetStringLibrary.h"
 #include "EdGraphSchema_K2.h"
@@ -97,6 +98,38 @@ bool FMCPSetFunctionPureTest::RunTest(const FString& Parameters)
 	// and back
 	TestTrue(TEXT("set impure reports OK"), UMCPEditorToolsToolset::SetFunctionPure(Path, TEXT("TempFn"), false).StartsWith(TEXT("OK pure=false")));
 	TestFalse(TEXT("entry no longer pure"), Entry->HasAnyExtraFlags(FUNC_BlueprintPure));
+
+	// Round 3c (2026-11-29): a pure function that RETURNS a value keeps its plain entry -> return link and must return it (the old guard forced the link off: the return value was 0).
+	// Fail-once proof: MCP_PURE_BREAK=1 unlinks entry -> return again after the call (the old behaviour): the function returns 0 and the check fails.
+	{
+		UEdGraph* RFn = FBlueprintEditorUtils::CreateNewGraph(BP, TEXT("ReturnFn"), UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+		FBlueprintEditorUtils::AddFunctionGraph<UClass>(BP, RFn, true, nullptr);
+		UK2Node_FunctionEntry* REntry = nullptr;
+		for (UEdGraphNode* N : RFn->Nodes) { REntry = Cast<UK2Node_FunctionEntry>(N); if (REntry) { break; } }
+		if (!TestNotNull(TEXT("return function entry exists"), REntry)) { MCPTestUtils::Cleanup(BP); return false; }
+		UK2Node_FunctionResult* Res = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(REntry);
+		FEdGraphPinType FloatType; FloatType.PinCategory = UEdGraphSchema_K2::PC_Real; FloatType.PinSubCategory = UEdGraphSchema_K2::PC_Double;
+		UEdGraphPin* OutPin = Res->CreateUserDefinedPin(TEXT("Out"), FloatType, EGPD_Input);
+		if (OutPin) { OutPin->DefaultValue = TEXT("7.0"); }
+		GetDefault<UEdGraphSchema_K2>()->TryCreateConnection(REntry->FindPinChecked(UEdGraphSchema_K2::PN_Then), Res->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
+		const FString RetOk = UMCPEditorToolsToolset::SetFunctionPure(Path, TEXT("ReturnFn"), true);
+		TestTrue(TEXT("pure with the plain entry -> return link is accepted"), RetOk.StartsWith(TEXT("OK pure=true")));
+		TestEqual(TEXT("the entry -> return link is still there"), REntry->FindPinChecked(UEdGraphSchema_K2::PN_Then)->LinkedTo.Num(), 1);
+		if (!FPlatformMisc::GetEnvironmentVariable(TEXT("MCP_PURE_BREAK")).IsEmpty())
+		{
+			REntry->FindPinChecked(UEdGraphSchema_K2::PN_Then)->BreakAllPinLinks();
+			FKismetEditorUtilities::CompileBlueprint(BP);
+		}
+		UFunction* RF = BP->GeneratedClass ? BP->GeneratedClass->FindFunctionByName(TEXT("ReturnFn")) : nullptr;
+		if (TestNotNull(TEXT("compiled return function exists"), RF))
+		{
+			TArray<uint8> Params; Params.SetNumZeroed(RF->ParmsSize);
+			BP->GeneratedClass->GetDefaultObject()->ProcessEvent(RF, Params.GetData());
+			double Seen = -1.0;
+			for (TFieldIterator<FProperty> It(RF); It; ++It) { if (const FDoubleProperty* DP = CastField<FDoubleProperty>(*It)) { Seen = DP->GetPropertyValue_InContainer(Params.GetData()); } }
+			TestEqual(TEXT("the pure function returns its value (7), not 0"), Seen, 7.0);
+		}
+	}
 
 	MCPTestUtils::Cleanup(BP);
 	if (HasAnyErrors()) { return false; }

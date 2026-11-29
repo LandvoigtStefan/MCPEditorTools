@@ -497,9 +497,13 @@ FString UMCPEditorToolsToolset::SetFunctionPure(const FString& BlueprintPath, co
 	{
 		if (UEdGraphPin* Then = Entry->FindPin(UEdGraphSchema_K2::PN_Then))
 		{
-			if (Then->LinkedTo.Num() > 0)
+			// Round 3c (2026-11-29): the plain entry -> return link is KEPT and allowed (without it the return value is 0); only other exec nodes are refused
+				for (const UEdGraphPin* Linked : Then->LinkedTo)
 			{
-				return MCPToolUtils::Error(TEXT("function still has execution flow (entry 'then' is linked). A pure function can only have data nodes: rewire first"));
+				if (Linked && !Cast<UK2Node_FunctionResult>(Linked->GetOwningNode()))
+				{
+					return MCPToolUtils::Error(TEXT("function still has execution flow (entry 'then' is linked to an exec node other than the return node). A pure function can only have data nodes: rewire first"));
+				}
 			}
 		}
 		Entry->Modify();
